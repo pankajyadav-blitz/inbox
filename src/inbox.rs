@@ -63,6 +63,16 @@ impl State {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Profile {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub real_name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
@@ -78,10 +88,30 @@ pub struct User {
     pub deleted: bool,
     #[serde(default)]
     pub is_bot: bool,
+    #[serde(default)]
+    pub profile: Profile,
+}
+
+impl User {
+    pub fn effective_display_name(&self) -> Option<String> {
+        self.display_name
+            .clone()
+            .or_else(|| self.profile.display_name.clone())
+    }
+
+    pub fn effective_real_name(&self) -> Option<String> {
+        self.real_name
+            .clone()
+            .or_else(|| self.profile.real_name.clone())
+    }
+
+    pub fn effective_email(&self) -> Option<String> {
+        self.email.clone().or_else(|| self.profile.email.clone())
+    }
 }
 
 pub fn load_users(api: &mut Api) -> Result<HashMap<String, User>> {
-    let path = slack_dir().join("users_cache.json");
+    let path = slack_dir().join("users_cache_v2.json");
     let fresh = std::fs::metadata(&path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
@@ -114,10 +144,9 @@ pub fn load_users(api: &mut Api) -> Result<HashMap<String, User>> {
 pub fn user_label(users: &HashMap<String, User>, user_id: &str) -> String {
     match users.get(user_id) {
         Some(user) => user
-            .display_name
-            .clone()
+            .effective_display_name()
             .filter(|name| !name.is_empty())
-            .or_else(|| user.real_name.clone())
+            .or_else(|| user.effective_real_name())
             .or_else(|| user.name.clone())
             .unwrap_or_else(|| user_id.to_string()),
         None => user_id.to_string(),
@@ -395,7 +424,12 @@ fn message_thread_ts(message: &Value) -> Option<String> {
     None
 }
 
-fn message_url(base: &str, channel_id: &str, ts: &str, thread_ts: Option<&str>) -> Option<String> {
+pub fn message_url(
+    base: &str,
+    channel_id: &str,
+    ts: &str,
+    thread_ts: Option<&str>,
+) -> Option<String> {
     let base = base.trim_end_matches('/');
     if base.is_empty() || channel_id.is_empty() || ts.is_empty() {
         return None;

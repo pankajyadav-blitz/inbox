@@ -93,7 +93,7 @@ pub fn open_in_browser(url: &str) -> Result<()> {
 pub fn print_whoami(value: &Value) {
     init_colors();
     println!(
-        "{} {} {}",
+        "Logged in as {} {} {}",
         text(value, "user").unwrap_or_default().bold(),
         text(value, "user_id").unwrap_or_default().dimmed(),
         format!("· {}", text(value, "team").unwrap_or_default()).dimmed()
@@ -115,17 +115,30 @@ pub fn print_users(users: &[Value]) {
         " people ".black().on_yellow().bold(),
         format!("{} match(es)", users.len()).dimmed()
     );
+    if users.is_empty() {
+        return;
+    }
+    let names: Vec<String> = users
+        .iter()
+        .map(|user| text(user, "name").unwrap_or_default())
+        .collect();
+    let width = names.iter().map(|name| name.len()).max().unwrap_or(0) + 2;
+    println!(
+        "\n  {}",
+        format!(
+            "{:<width$}{:<20} {:<14} {}",
+            "NAME", "DISPLAY NAME", "ID", "EMAIL"
+        )
+        .dimmed()
+    );
     for user in users {
         let name = text(user, "name").unwrap_or_default();
         let real = text(user, "real_name").unwrap_or_default();
         let email = text(user, "email").unwrap_or_default();
         let id = text(user, "id").unwrap_or_default();
         println!(
-            "  {} {} {} {}",
-            name.bold(),
-            real.dimmed(),
-            id.dimmed(),
-            email.dimmed()
+            "  {}",
+            format!("{:<width$}{:<20} {:<14} {}", name, real, id, email)
         );
     }
 }
@@ -137,16 +150,43 @@ pub fn print_channels(channels: &[Value]) {
         " channels ".black().on_yellow().bold(),
         format!("{} conversation(s)", channels.len()).dimmed()
     );
-    for channel in channels {
-        let name = text(channel, "name").unwrap_or_default();
+    if channels.is_empty() {
+        return;
+    }
+    let names: Vec<String> = channels
+        .iter()
+        .map(|channel| {
+            let name = text(channel, "name").unwrap_or_default();
+            if name.is_empty() {
+                text(channel, "user").unwrap_or_default()
+            } else {
+                name
+            }
+        })
+        .collect();
+    let width = names
+        .iter()
+        .map(|name| name.len())
+        .max()
+        .unwrap_or(0)
+        .min(50)
+        + 2;
+    println!(
+        "\n  {}",
+        format!("{:<width$}{:<16} {}", "NAME", "ID", "USER").dimmed()
+    );
+    for (channel, name) in channels.iter().zip(names) {
         let id = text(channel, "id").unwrap_or_default();
         let user = text(channel, "user").unwrap_or_default();
-        println!(
-            "  {} {} {}",
-            if name.is_empty() { id.clone() } else { name }.bold(),
-            id.dimmed(),
-            user.dimmed()
-        );
+        let name = if name.chars().count() > width - 2 {
+            name.chars()
+                .take(width.saturating_sub(3))
+                .collect::<String>()
+                + "…"
+        } else {
+            name
+        };
+        println!("  {}", format!("{:<width$}{:<16} {}", name, id, user));
     }
 }
 
@@ -154,6 +194,9 @@ pub fn print_messages(
     messages: &[Value],
     users: &std::collections::HashMap<String, User>,
     title: &str,
+    channel_id: &str,
+    base_url: &str,
+    full: bool,
 ) {
     init_colors();
     println!(
@@ -170,11 +213,24 @@ pub fn print_messages(
         };
         let when = format_timestamp(&text(message, "ts").unwrap_or_default());
         println!("\n  {} {}", user.bold(), when.dimmed());
-        print_body(&text(message, "text").unwrap_or_default());
+        let body = text(message, "text").unwrap_or_default();
+        if full {
+            print_body(&body);
+        } else {
+            let preview = inbox::snippet(message, "text", 260);
+            if !preview.is_empty() {
+                println!("    {preview}");
+            }
+        }
+        let ts = text(message, "ts").unwrap_or_default();
+        let thread_ts = text(message, "thread_ts");
+        if let Some(url) = inbox::message_url(base_url, channel_id, &ts, thread_ts.as_deref()) {
+            println!("    {}", format!("↗ {url}").dimmed());
+        }
     }
 }
 
-pub fn print_search(results: &[Value]) {
+pub fn print_search(results: &[Value], full: bool) {
     init_colors();
     println!(
         "{} {}",
@@ -191,7 +247,15 @@ pub fn print_search(results: &[Value]) {
             format!("in {channel}").dimmed(),
             when.dimmed()
         );
-        print_body(&text(result, "text").unwrap_or_default());
+        let body = text(result, "text").unwrap_or_default();
+        if full {
+            print_body(&body);
+        } else {
+            let preview = inbox::snippet(result, "text", 260);
+            if !preview.is_empty() {
+                println!("    {preview}");
+            }
+        }
         if let Some(url) = text(result, "permalink") {
             println!("    {}", format!("↗ {url}").dimmed());
         }
@@ -205,19 +269,55 @@ pub fn print_files(files: &[Value]) {
         " files ".black().on_yellow().bold(),
         format!("{} file(s)", files.len()).dimmed()
     );
+    if files.is_empty() {
+        return;
+    }
+    println!(
+        "\n  {}",
+        format!("{:<42}{:<8} {:<10} {}", "NAME", "TYPE", "SIZE", "ID").dimmed()
+    );
     for file in files {
         let name = text(file, "name").unwrap_or_default();
-        let id = text(file, "id").unwrap_or_default();
+        let name = if name.is_empty() {
+            text(file, "id").unwrap_or_default()
+        } else {
+            name
+        };
+        let name = if name.chars().count() > 40 {
+            name.chars().take(39).collect::<String>() + "…"
+        } else {
+            name
+        };
         let kind = text(file, "filetype").unwrap_or_default();
+        let size = file
+            .get("size")
+            .and_then(Value::as_u64)
+            .map(human_size)
+            .unwrap_or_default();
+        let id = text(file, "id").unwrap_or_default();
         println!(
-            "  {} {} {}",
-            if name.is_empty() { id.clone() } else { name }.bold(),
-            kind.dimmed(),
-            id.dimmed()
+            "  {}",
+            format!("{:<42}{:<8} {:<10} {}", name, kind, size, id)
         );
         if let Some(url) = text(file, "permalink") {
             println!("    {}", format!("↗ {url}").dimmed());
         }
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes / GB)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes / KB)
+    } else {
+        format!("{bytes:.0} B")
     }
 }
 
@@ -283,6 +383,38 @@ pub fn print_config(value: &Value) {
             "· token missing (run `inbox init`)".red().to_string()
         }
     );
+}
+
+pub fn print_status(
+    config_path: &str,
+    configured: bool,
+    running: bool,
+    threads: usize,
+    state_path: &str,
+) {
+    init_colors();
+    println!("{}", " status ".black().on_yellow().bold());
+    println!("  {:<10} {}", "config", config_path);
+    println!(
+        "  {:<10} {}",
+        "token",
+        if configured {
+            "configured".green().to_string()
+        } else {
+            "missing (run `inbox init`)".red().to_string()
+        }
+    );
+    println!(
+        "  {:<10} {}",
+        "watcher",
+        if running {
+            "running".green().to_string()
+        } else {
+            "not running".dimmed().to_string()
+        }
+    );
+    println!("  {:<10} {} tracked", "threads", threads);
+    println!("  {:<10} {}", "state", state_path);
 }
 
 fn format_timestamp(ts: &str) -> String {

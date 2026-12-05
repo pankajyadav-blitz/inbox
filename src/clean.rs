@@ -35,6 +35,7 @@ pub fn run(all: bool) -> Result<Report> {
         State::path(),
         State::path().with_extension("json.tmp"),
         slack_dir().join("users_cache.json"),
+        slack_dir().join("users_cache_v2.json"),
         slack_dir().join("inbox.lock"),
         slack_dir().join("inbox.jsonl"),
         slack_dir().join("inbox.log"),

@@ -110,6 +110,8 @@ enum Command {
         to: Option<String>,
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        #[arg(long, help = "show full message text instead of a preview")]
+        full: bool,
     },
     /// Read a person's DM.
     Dm {
@@ -120,9 +122,16 @@ enum Command {
         to: Option<String>,
         #[arg(long, default_value_t = 200)]
         limit: usize,
+        #[arg(long, help = "show full message text instead of a preview")]
+        full: bool,
     },
     /// Read a thread (channel + thread ts).
-    Thread { channel: String, ts: String },
+    Thread {
+        channel: String,
+        ts: String,
+        #[arg(long, help = "show full message text instead of a preview")]
+        full: bool,
+    },
     /// Search messages.
     #[command(alias = "s")]
     Search {
@@ -142,6 +151,8 @@ enum Command {
         before: Option<String>,
         #[arg(long, default_value_t = 1, help = "pages of 100 results to fetch")]
         pages: u32,
+        #[arg(long, help = "show full message text instead of a preview")]
+        full: bool,
     },
     /// List files.
     Files {
@@ -253,22 +264,43 @@ fn user_json(user: &User) -> Value {
     json!({
         "id": user.id,
         "name": user.name,
-        "real_name": user.real_name,
-        "display_name": user.display_name,
-        "email": user.email,
+        "real_name": user.effective_real_name(),
+        "display_name": user.effective_display_name(),
+        "email": user.effective_email(),
         "deleted": user.deleted,
         "is_bot": user.is_bot,
     })
 }
 
-fn render_messages(render: inbox::Render, api: &mut Api, messages: &[Value], title: &str) {
+fn render_messages(
+    render: inbox::Render,
+    api: &mut Api,
+    messages: &[Value],
+    title: &str,
+    channel_id: &str,
+    full: bool,
+) {
+    let base_url = api
+        .auth_test()
+        .ok()
+        .and_then(|value| text(&value, "url"))
+        .unwrap_or_default();
     if render == inbox::Render::Json {
         for message in messages {
-            emit(slim_message(message));
+            let mut value = slim_message(message);
+            let ts = text(message, "ts").unwrap_or_default();
+            let thread_ts = text(message, "thread_ts");
+            value["url"] = json!(inbox::message_url(
+                &base_url,
+                channel_id,
+                &ts,
+                thread_ts.as_deref()
+            ));
+            emit(value);
         }
     } else {
         let users = inbox::load_users(api).unwrap_or_default();
-        ui::print_messages(messages, &users, title);
+        ui::print_messages(messages, &users, title, channel_id, &base_url, full);
     }
 }
 
@@ -278,14 +310,19 @@ fn find_users(users: &[User], needle: &str) -> Vec<User> {
         .iter()
         .filter(|user| !user.deleted && !user.is_bot)
         .filter(|user| {
-            [&user.name, &user.real_name, &user.display_name, &user.email]
-                .iter()
-                .any(|field| {
-                    field
-                        .as_deref()
-                        .map(|value| value.to_lowercase().contains(&needle))
-                        .unwrap_or(false)
-                })
+            [
+                &user.name,
+                &user.effective_real_name(),
+                &user.effective_display_name(),
+                &user.effective_email(),
+            ]
+            .iter()
+            .any(|field| {
+                field
+                    .as_deref()
+                    .map(|value| value.to_lowercase().contains(&needle))
+                    .unwrap_or(false)
+            })
         })
         .cloned()
         .collect()
@@ -474,21 +511,13 @@ fn main() -> Result<()> {
                     "state": State::path(),
                 }));
             } else {
-                println!("config     {}", config::config_path().display());
-                println!(
-                    "token      {}",
-                    if configured {
-                        "configured"
-                    } else {
-                        "missing (run `inbox init`)"
-                    }
+                ui::print_status(
+                    &config::config_path().display().to_string(),
+                    configured,
+                    running,
+                    state.threads.len(),
+                    &State::path().display().to_string(),
                 );
-                println!(
-                    "watcher    {}",
-                    if running { "running" } else { "not running" }
-                );
-                println!("threads    {} tracked", state.threads.len());
-                println!("state      {}", State::path().display());
             }
         }
         Command::Completions { shell } => {
@@ -592,13 +621,19 @@ fn main() -> Result<()> {
                 "public_channel,private_channel"
             };
             let needle = search.map(|value| value.to_lowercase());
+            let users = inbox::load_users(&mut api).unwrap_or_default();
             let mut channels = Vec::new();
             for channel in api.users_conversations(types)? {
                 let id = text(&channel, "id").unwrap_or_default();
                 let name = text(&channel, "name").unwrap_or_default();
                 let user = text(&channel, "user").unwrap_or_default();
+                let user_name = if user.is_empty() {
+                    String::new()
+                } else {
+                    inbox::user_label(&users, &user)
+                };
                 if let Some(needle) = &needle {
-                    let haystack = format!("{id} {name} {user}").to_lowercase();
+                    let haystack = format!("{id} {name} {user} {user_name}").to_lowercase();
                     if !haystack.contains(needle) {
                         continue;
                     }
@@ -614,6 +649,25 @@ fn main() -> Result<()> {
                     emit(channel);
                 }
             } else {
+                for channel in &mut channels {
+                    let user_id = channel
+                        .get("user")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if !user_id.is_empty() {
+                        let label = inbox::user_label(&users, &user_id);
+                        channel["user"] = json!(label);
+                        if channel
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .is_empty()
+                        {
+                            channel["name"] = json!(format!("@{label}"));
+                        }
+                    }
+                }
                 ui::print_channels(&channels);
             }
         }
@@ -622,19 +676,21 @@ fn main() -> Result<()> {
             from,
             to,
             limit,
+            full,
         } => {
             let mut api = Api::new()?;
             let channel_id = resolve_channel(&mut api, &channel)?;
             let oldest = from.as_deref().map(|date| epoch(date, false)).transpose()?;
             let latest = to.as_deref().map(|date| epoch(date, true)).transpose()?;
             let messages = api.history(&channel_id, oldest, latest, limit)?;
-            render_messages(render, &mut api, &messages, &channel);
+            render_messages(render, &mut api, &messages, &channel, &channel_id, full);
         }
         Command::Dm {
             name,
             from,
             to,
             limit,
+            full,
         } => {
             let mut api = Api::new()?;
             let target = format!("@{}", name.trim_start_matches('@'));
@@ -642,13 +698,27 @@ fn main() -> Result<()> {
             let oldest = from.as_deref().map(|date| epoch(date, false)).transpose()?;
             let latest = to.as_deref().map(|date| epoch(date, true)).transpose()?;
             let messages = api.history(&channel_id, oldest, latest, limit)?;
-            render_messages(render, &mut api, &messages, &format!("@{name}"));
+            render_messages(
+                render,
+                &mut api,
+                &messages,
+                &format!("@{name}"),
+                &channel_id,
+                full,
+            );
         }
-        Command::Thread { channel, ts } => {
+        Command::Thread { channel, ts, full } => {
             let mut api = Api::new()?;
             let channel_id = resolve_channel(&mut api, &channel)?;
             let messages = api.replies(&channel_id, &ts, None, 200)?;
-            render_messages(render, &mut api, &messages, &format!("{channel} thread"));
+            render_messages(
+                render,
+                &mut api,
+                &messages,
+                &format!("{channel} thread"),
+                &channel_id,
+                full,
+            );
         }
         Command::Search {
             query,
@@ -659,6 +729,7 @@ fn main() -> Result<()> {
             after,
             before,
             pages,
+            full,
         } => {
             let mut api = Api::new()?;
             let mut query = query.join(" ");
@@ -718,7 +789,7 @@ fn main() -> Result<()> {
                     emit(result);
                 }
             } else {
-                ui::print_search(&results);
+                ui::print_search(&results, full);
             }
         }
         Command::Files {
@@ -744,6 +815,7 @@ fn main() -> Result<()> {
                         "title": text(file, "title"),
                         "filetype": text(file, "filetype"),
                         "user": text(file, "user"),
+                        "size": file.get("size").and_then(Value::as_u64),
                         "created": file.get("created").and_then(Value::as_u64),
                         "channels": file.get("channels").cloned().unwrap_or_else(|| json!([])),
                         "ims": file.get("ims").cloned().unwrap_or_else(|| json!([])),
