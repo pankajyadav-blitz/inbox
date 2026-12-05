@@ -1,0 +1,735 @@
+mod config;
+mod inbox;
+mod slack;
+mod ui;
+mod update;
+
+use anyhow::{bail, Context, Result};
+use clap::{CommandFactory, Parser, Subcommand};
+use inbox::{Options, State, User};
+use serde_json::{json, Value};
+use slack::Api;
+
+#[derive(Parser)]
+#[command(
+    name = "inbox",
+    version,
+    about = "Slack as you: mentions, thread replies, DMs, search, send. JSON lines."
+)]
+struct Cli {
+    #[arg(long, global = true, help = "force JSON output even on a terminal")]
+    json: bool,
+    #[arg(long, global = true, help = "force the pretty UI even when piped")]
+    pretty: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// One-shot: print what needs your attention since the last check.
+    Check {
+        #[arg(long, help = "look back N hours instead of the saved checkpoint")]
+        hours: Option<f64>,
+        #[arg(long, help = "start from YYYY-MM-DD instead of the saved checkpoint")]
+        from: Option<String>,
+        #[arg(long, help = "do not advance the saved checkpoint")]
+        peek: bool,
+        #[arg(long, help = "append JSON lines to this file")]
+        out: Option<String>,
+    },
+    /// Watch in near-real-time; prints new mentions, thread replies and DMs.
+    Watch {
+        #[arg(long, default_value_t = 15, help = "poll interval in seconds")]
+        interval: u64,
+        #[arg(long, help = "look back N hours on the first pass")]
+        hours: Option<f64>,
+        #[arg(long, help = "start from YYYY-MM-DD on the first pass")]
+        from: Option<String>,
+        #[arg(long, help = "do not advance the saved checkpoint")]
+        peek: bool,
+        #[arg(long, help = "append JSON lines to this file")]
+        out: Option<String>,
+        #[arg(long, help = "desktop notification for each batch of new messages")]
+        notify: bool,
+    },
+    /// Mark everything up to now as read.
+    MarkRead,
+    /// Update inbox to the latest GitHub release.
+    Update,
+    /// Show config, checkpoint and whether the watcher is running.
+    Status,
+    /// Print shell completions (bash, zsh, fish, elvish, powershell).
+    Completions { shell: clap_complete::Shell },
+    /// Reply in a thread. Requires --confirm.
+    Reply {
+        target: String,
+        thread_ts: String,
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Copy the current ack-bot user token into the config file.
+    Init {
+        #[arg(long, help = "replace an existing token")]
+        force: bool,
+    },
+    /// Print the config path and whether a token is configured.
+    Config,
+    /// Show the authenticated Slack user.
+    Whoami,
+    /// List the token's OAuth scopes.
+    Scopes,
+    /// Find users by name, display name or email.
+    User { name: String },
+    /// List channels (add --all for DMs and group DMs).
+    #[command(alias = "ch")]
+    Channels {
+        #[arg(long)]
+        all: bool,
+        #[arg(long, help = "only names/ids containing this text")]
+        search: Option<String>,
+    },
+    /// Read a channel's recent messages.
+    History {
+        channel: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Read a person's DM.
+    Dm {
+        name: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Read a thread (channel + thread ts).
+    Thread { channel: String, ts: String },
+    /// Search messages.
+    #[command(alias = "s")]
+    Search {
+        #[arg(required = true, num_args = 1..)]
+        query: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        count: usize,
+        #[arg(long, help = "only messages from this person")]
+        from_user: Option<String>,
+        #[arg(long, help = "only in this channel")]
+        in_channel: Option<String>,
+        #[arg(long, help = "only thread replies")]
+        threads: bool,
+        #[arg(long, help = "only after YYYY-MM-DD")]
+        after: Option<String>,
+        #[arg(long, help = "only before YYYY-MM-DD")]
+        before: Option<String>,
+        #[arg(long, default_value_t = 1, help = "pages of 100 results to fetch")]
+        pages: u32,
+    },
+    /// List files.
+    Files {
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        types: Option<String>,
+    },
+    /// Download a file by id.
+    Download { file_id: String, path: String },
+    /// Send a message as yourself. Requires --confirm.
+    Send {
+        target: String,
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(long, help = "reply in this thread ts")]
+        thread: Option<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Upload a file. Requires --confirm.
+    Upload {
+        target: String,
+        path: String,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Add a reaction. Requires --confirm.
+    React {
+        channel: String,
+        ts: String,
+        emoji: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Remove a reaction. Requires --confirm.
+    Unreact {
+        channel: String,
+        ts: String,
+        emoji: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+fn emit(value: Value) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{}", slack::json(value));
+}
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn epoch(date: &str, end_of_day: bool) -> Result<f64> {
+    let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("dates must be YYYY-MM-DD"))?;
+    let date = if end_of_day {
+        date + chrono::Duration::days(1)
+    } else {
+        date
+    };
+    let moment = date
+        .and_hms_opt(0, 0, 0)
+        .and_then(|naive| naive.and_local_timezone(chrono::Local).single())
+        .ok_or_else(|| anyhow::anyhow!("invalid date"))?;
+    Ok(moment.timestamp() as f64)
+}
+
+fn slim_message(message: &Value) -> Value {
+    let files: Vec<Value> = message
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .map(|file| {
+                    json!({
+                        "id": text(file, "id"),
+                        "name": text(file, "name"),
+                        "filetype": text(file, "filetype"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "ts": text(message, "ts"),
+        "thread_ts": text(message, "thread_ts"),
+        "user": text(message, "user"),
+        "text": text(message, "text"),
+        "reply_count": message.get("reply_count").and_then(Value::as_u64),
+        "files": files,
+    })
+}
+
+fn user_json(user: &User) -> Value {
+    json!({
+        "id": user.id,
+        "name": user.name,
+        "real_name": user.real_name,
+        "display_name": user.display_name,
+        "email": user.email,
+        "deleted": user.deleted,
+        "is_bot": user.is_bot,
+    })
+}
+
+fn find_users(users: &[User], needle: &str) -> Vec<User> {
+    let needle = needle.trim_start_matches('@').to_lowercase();
+    users
+        .iter()
+        .filter(|user| !user.deleted && !user.is_bot)
+        .filter(|user| {
+            [&user.name, &user.real_name, &user.display_name, &user.email]
+                .iter()
+                .any(|field| {
+                    field
+                        .as_deref()
+                        .map(|value| value.to_lowercase().contains(&needle))
+                        .unwrap_or(false)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_user(api: &mut Api, name: &str) -> Result<User> {
+    let users: Vec<User> = inbox::load_users(api)?.into_values().collect();
+    let matches = find_users(&users, name);
+    if matches.len() != 1 {
+        let shown: Vec<Value> = matches.iter().take(10).map(user_json).collect();
+        bail!(
+            "'{name}' matches {} users: {}",
+            matches.len(),
+            serde_json::to_string(&shown)?
+        );
+    }
+    Ok(matches.into_iter().next().unwrap())
+}
+
+fn looks_like_id(target: &str) -> bool {
+    let mut chars = target.chars();
+    matches!(chars.next(), Some('C' | 'G' | 'D'))
+        && target.len() > 1
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+fn resolve_channel(api: &mut Api, target: &str) -> Result<String> {
+    if looks_like_id(target) {
+        return Ok(target.to_string());
+    }
+    if let Some(name) = target.strip_prefix('@') {
+        let user = resolve_user(api, name)?;
+        return api.open_dm(&user.id);
+    }
+    let name = target.trim_start_matches('#');
+    for channel in api.conversations("public_channel,private_channel")? {
+        if text(&channel, "name").as_deref() == Some(name) {
+            return text(&channel, "id").context("channel has no id");
+        }
+    }
+    bail!("channel '{target}' not found")
+}
+
+fn main() -> Result<()> {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    let cli = Cli::parse();
+    let render = if cli.json {
+        inbox::Render::Json
+    } else if cli.pretty {
+        inbox::Render::Pretty
+    } else if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        inbox::Render::Pretty
+    } else {
+        inbox::Render::Json
+    };
+    let command = cli.command.unwrap_or(Command::Check {
+        hours: None,
+        from: None,
+        peek: false,
+        out: None,
+    });
+    match command {
+        Command::Init { force } => {
+            let path = config::init_config(force)?;
+            emit(json!({"config": path, "token": "set"}));
+        }
+        Command::Config => {
+            let configured = config::load_config()
+                .map(|config| !config.token.is_empty())
+                .unwrap_or(false);
+            let env_token = config::read_env().contains_key("SLACK_USER_TOKEN");
+            emit(json!({
+                "config": config::config_path(),
+                "token_configured": configured,
+                "env_token_present": env_token,
+                "state": State::path(),
+            }));
+        }
+        Command::Check {
+            hours,
+            from,
+            peek,
+            out,
+        } => inbox::run(
+            Options {
+                watch: false,
+                interval: 15,
+                peek,
+                hours,
+                from,
+                out,
+                notify: false,
+            },
+            render,
+        )?,
+        Command::Watch {
+            interval,
+            hours,
+            from,
+            peek,
+            out,
+            notify,
+        } => inbox::run(
+            Options {
+                watch: true,
+                interval: interval.max(5),
+                peek,
+                hours,
+                from,
+                out,
+                notify,
+            },
+            if render == inbox::Render::Pretty {
+                inbox::Render::Tui
+            } else {
+                inbox::Render::Json
+            },
+        )?,
+        Command::Update => update::run()?,
+        Command::MarkRead => {
+            let checkpoint = inbox::mark_read()?;
+            if render == inbox::Render::Json {
+                emit(json!({"last_check": checkpoint}));
+            } else {
+                println!("Marked everything up to now as read.");
+            }
+        }
+        Command::Status => {
+            let configured = config::load_config()
+                .map(|config| !config.token.is_empty())
+                .unwrap_or(false);
+            let state = State::load();
+            let running = inbox::watcher_running();
+            if render == inbox::Render::Json {
+                emit(json!({
+                    "config": config::config_path(),
+                    "token_configured": configured,
+                    "watcher_running": running,
+                    "checkpoint": state.last_check,
+                    "tracked_threads": state.threads.len(),
+                    "state": State::path(),
+                }));
+            } else {
+                println!("config     {}", config::config_path().display());
+                println!(
+                    "token      {}",
+                    if configured {
+                        "configured"
+                    } else {
+                        "missing (run `inbox init`)"
+                    }
+                );
+                println!(
+                    "watcher    {}",
+                    if running { "running" } else { "not running" }
+                );
+                println!("threads    {} tracked", state.threads.len());
+                println!("state      {}", State::path().display());
+            }
+        }
+        Command::Completions { shell } => {
+            let mut command = Cli::command();
+            clap_complete::generate(shell, &mut command, "inbox", &mut std::io::stdout());
+        }
+        Command::Reply {
+            target,
+            thread_ts,
+            text,
+            confirm,
+        } => send_message(target, text, Some(thread_ts), confirm)?,
+        Command::Send {
+            target,
+            text: message,
+            thread,
+            confirm,
+        } => send_message(target, message, thread, confirm)?,
+        Command::Upload {
+            target,
+            path,
+            comment,
+            thread,
+            confirm,
+        } => {
+            if !confirm {
+                bail!("refusing to post without --confirm (show the user the exact file and recipient first)");
+            }
+            let mut api = Api::new()?;
+            let channel_id = resolve_channel(&mut api, &target)?;
+            let bytes = std::fs::read(&path)?;
+            let filename = std::path::Path::new(&path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("file")
+                .to_string();
+            let upload = api.get(
+                "files.getUploadURLExternal",
+                &[("filename", filename), ("length", bytes.len().to_string())],
+            )?;
+            let upload_url = text(&upload, "upload_url").context("no upload_url")?;
+            let file_id = text(&upload, "file_id").context("no file_id")?;
+            api.upload_bytes(&upload_url, &bytes)?;
+            let mut body = json!({
+                "files": [{"id": file_id}],
+                "channel_id": channel_id,
+            });
+            if let Some(comment) = comment {
+                body["initial_comment"] = json!(comment);
+            }
+            if let Some(thread) = thread {
+                body["thread_ts"] = json!(thread);
+            }
+            api.post("files.completeUploadExternal", &body)?;
+            emit(json!({"file_id": file_id, "channel": channel_id}));
+        }
+        Command::Whoami => {
+            let mut api = Api::new()?;
+            let value = api.auth_test()?;
+            emit(json!({
+                "user": text(&value, "user"),
+                "user_id": text(&value, "user_id"),
+                "team": text(&value, "team"),
+            }));
+        }
+        Command::Scopes => {
+            let mut api = Api::new()?;
+            emit(json!(api.scopes()?));
+        }
+        Command::User { name } => {
+            let mut api = Api::new()?;
+            let users: Vec<User> = inbox::load_users(&mut api)?.into_values().collect();
+            for user in find_users(&users, &name) {
+                emit(user_json(&user));
+            }
+        }
+        Command::Channels { all, search } => {
+            let mut api = Api::new()?;
+            let types = if all {
+                "public_channel,private_channel,im,mpim"
+            } else {
+                "public_channel,private_channel"
+            };
+            let needle = search.map(|value| value.to_lowercase());
+            for channel in api.users_conversations(types)? {
+                let id = text(&channel, "id").unwrap_or_default();
+                let name = text(&channel, "name").unwrap_or_default();
+                let user = text(&channel, "user").unwrap_or_default();
+                if let Some(needle) = &needle {
+                    let haystack = format!("{id} {name} {user}").to_lowercase();
+                    if !haystack.contains(needle) {
+                        continue;
+                    }
+                }
+                emit(json!({
+                    "id": id,
+                    "name": name,
+                    "user": user,
+                }));
+            }
+        }
+        Command::History {
+            channel,
+            from,
+            to,
+            limit,
+        } => {
+            let mut api = Api::new()?;
+            let channel_id = resolve_channel(&mut api, &channel)?;
+            let oldest = from.as_deref().map(|date| epoch(date, false)).transpose()?;
+            let latest = to.as_deref().map(|date| epoch(date, true)).transpose()?;
+            for message in api.history(&channel_id, oldest, latest, limit)? {
+                emit(slim_message(&message));
+            }
+        }
+        Command::Dm {
+            name,
+            from,
+            to,
+            limit,
+        } => {
+            let mut api = Api::new()?;
+            let target = format!("@{}", name.trim_start_matches('@'));
+            let channel_id = resolve_channel(&mut api, &target)?;
+            let oldest = from.as_deref().map(|date| epoch(date, false)).transpose()?;
+            let latest = to.as_deref().map(|date| epoch(date, true)).transpose()?;
+            for message in api.history(&channel_id, oldest, latest, limit)? {
+                emit(slim_message(&message));
+            }
+        }
+        Command::Thread { channel, ts } => {
+            let mut api = Api::new()?;
+            let channel_id = resolve_channel(&mut api, &channel)?;
+            for message in api.replies(&channel_id, &ts, None, 200)? {
+                emit(slim_message(&message));
+            }
+        }
+        Command::Search {
+            query,
+            count,
+            from_user,
+            in_channel,
+            threads,
+            after,
+            before,
+            pages,
+        } => {
+            let mut api = Api::new()?;
+            let mut query = query.join(" ");
+            if let Some(name) = from_user {
+                let user = resolve_user(&mut api, &name)?;
+                let username = user.name.unwrap_or(user.id);
+                query.push_str(&format!(" from:{username}"));
+            }
+            if let Some(channel) = in_channel {
+                query.push_str(&format!(" in:{}", channel.trim_start_matches('#')));
+            }
+            if threads {
+                query.push_str(" is:thread");
+            }
+            if let Some(date) = after {
+                query.push_str(&format!(" after:{date}"));
+            }
+            if let Some(date) = before {
+                query.push_str(&format!(" before:{date}"));
+            }
+            let mut printed = 0;
+            'pages: for page in 1..=pages.max(1) {
+                let value = api.search(&query, page)?;
+                let Some(matches) = value
+                    .get("messages")
+                    .and_then(|messages| messages.get("matches"))
+                    .and_then(Value::as_array)
+                else {
+                    break;
+                };
+                for found in matches {
+                    let channel = found.get("channel").cloned().unwrap_or_else(|| json!({}));
+                    emit(json!({
+                        "channel": text(&channel, "name"),
+                        "channel_id": text(&channel, "id"),
+                        "user": text(found, "username"),
+                        "ts": text(found, "ts"),
+                        "text": text(found, "text"),
+                        "permalink": text(found, "permalink"),
+                    }));
+                    printed += 1;
+                    if printed >= count {
+                        break 'pages;
+                    }
+                }
+                let total_pages = value
+                    .get("messages")
+                    .and_then(|messages| messages.get("paging"))
+                    .and_then(|paging| paging.get("pages"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u32;
+                if page >= total_pages {
+                    break;
+                }
+            }
+        }
+        Command::Files {
+            user,
+            from,
+            to,
+            types,
+        } => {
+            let mut api = Api::new()?;
+            let user_id = match user {
+                Some(name) => Some(resolve_user(&mut api, &name)?.id),
+                None => None,
+            };
+            let ts_from = from.as_deref().map(|date| epoch(date, false)).transpose()?;
+            let ts_to = to.as_deref().map(|date| epoch(date, true)).transpose()?;
+            for file in api.files(user_id.as_deref(), ts_from, ts_to, types.as_deref(), 200)? {
+                emit(json!({
+                    "id": text(&file, "id"),
+                    "name": text(&file, "name"),
+                    "title": text(&file, "title"),
+                    "filetype": text(&file, "filetype"),
+                    "user": text(&file, "user"),
+                    "created": file.get("created").and_then(Value::as_u64),
+                    "channels": file.get("channels").cloned().unwrap_or_else(|| json!([])),
+                    "ims": file.get("ims").cloned().unwrap_or_else(|| json!([])),
+                    "groups": file.get("groups").cloned().unwrap_or_else(|| json!([])),
+                    "permalink": text(&file, "permalink"),
+                }));
+            }
+        }
+        Command::Download { file_id, path } => {
+            let mut api = Api::new()?;
+            let file = api.file_info(&file_id)?;
+            let url = text(&file, "url_private").context("file has no url_private")?;
+            let bytes = api.download_bytes(&url)?;
+            std::fs::write(&path, bytes)?;
+            emit(json!({"saved": path, "name": text(&file, "name")}));
+        }
+        Command::React {
+            channel,
+            ts,
+            emoji,
+            confirm,
+        } => {
+            react_command("reactions.add", channel, ts, emoji, confirm)?;
+        }
+        Command::Unreact {
+            channel,
+            ts,
+            emoji,
+            confirm,
+        } => {
+            react_command("reactions.remove", channel, ts, emoji, confirm)?;
+        }
+    }
+    Ok(())
+}
+
+fn send_message(
+    target: String,
+    message: Vec<String>,
+    thread: Option<String>,
+    confirm: bool,
+) -> Result<()> {
+    if !confirm {
+        bail!(
+            "refusing to post without --confirm (show the user the exact text and recipient first)"
+        );
+    }
+    let mut api = Api::new()?;
+    let channel_id = resolve_channel(&mut api, &target)?;
+    let mut body = json!({"channel": channel_id, "text": message.join(" ")});
+    if let Some(thread) = thread {
+        body["thread_ts"] = json!(thread);
+    }
+    let value = api.post("chat.postMessage", &body)?;
+    emit(json!({
+        "channel": text(&value, "channel"),
+        "ts": text(&value, "ts"),
+    }));
+    Ok(())
+}
+
+fn react_command(
+    method: &str,
+    channel: String,
+    ts: String,
+    emoji: String,
+    confirm: bool,
+) -> Result<()> {
+    if !confirm {
+        bail!("refusing to react without --confirm (only when the user asked for it)");
+    }
+    let mut api = Api::new()?;
+    let channel_id = resolve_channel(&mut api, &channel)?;
+    let emoji = emoji.trim_matches(':').to_string();
+    api.post(
+        method,
+        &json!({
+            "channel": channel_id,
+            "timestamp": ts,
+            "name": emoji,
+        }),
+    )?;
+    emit(json!({"ok": true, "reaction": emoji}));
+    Ok(())
+}

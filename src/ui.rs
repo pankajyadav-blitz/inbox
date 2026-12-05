@@ -1,0 +1,418 @@
+use crate::inbox::{self, Session};
+use crate::slack;
+use anyhow::Result;
+use chrono::Local;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use owo_colors::OwoColorize;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, Paragraph};
+use ratatui::Terminal;
+use serde_json::Value;
+use std::fs::File;
+use std::io::{self, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const SAFFRON: Color = Color::Rgb(255, 176, 0);
+const BLUE: Color = Color::Rgb(97, 175, 239);
+const GREEN: Color = Color::Rgb(80, 200, 120);
+const MUTED: Color = Color::Rgb(130, 130, 140);
+
+fn colors_enabled() -> bool {
+    use std::io::IsTerminal;
+    io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+pub fn init_colors() {
+    owo_colors::set_override(colors_enabled());
+}
+
+fn section_title(title: &str, count: usize, color: owo_colors::Rgb) -> String {
+    format!("{} ({})", title, count)
+        .color(color)
+        .bold()
+        .to_string()
+}
+
+pub fn print_check(items: &[Value], checkpoint: f64) {
+    init_colors();
+    let mentions: Vec<&Value> = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("mention"))
+        .collect();
+    let dms: Vec<&Value> = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("dm"))
+        .collect();
+    let threads: Vec<&Value> = items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("thread"))
+        .collect();
+
+    println!(
+        "{} {}",
+        " inbox ".black().on_yellow().bold(),
+        format!(
+            "{} new · checkpoint {}",
+            items.len(),
+            Local::now().format("%H:%M:%S")
+        )
+        .dimmed()
+    );
+
+    if items.is_empty() {
+        println!(
+            "\n  {} since {}.",
+            "Nothing new. You're all caught up.".green(),
+            inbox::relative_time(checkpoint)
+        );
+        return;
+    }
+
+    let sections = [
+        ("Mentions", &mentions, owo_colors::Rgb(255, 176, 0)),
+        ("Personal chats", &dms, owo_colors::Rgb(80, 200, 120)),
+        ("Thread replies", &threads, owo_colors::Rgb(97, 175, 239)),
+    ];
+    for (title, group, color) in sections {
+        if group.is_empty() {
+            continue;
+        }
+        println!("\n{}", section_title(title, group.len(), color));
+        for item in group {
+            let user = text(item, "user").unwrap_or_else(|| "someone".to_string());
+            let channel = text(item, "channel").unwrap_or_default();
+            let when = inbox::relative_time(timestamp(item));
+            let mut heading = format!("  {user}");
+            if !channel.is_empty() {
+                heading.push_str(&format!("  {}", channel.dimmed()));
+            }
+            heading.push_str(&format!("  {}", when.dimmed()));
+            println!("{heading}");
+            if let Some(subject) = text(item, "thread_subject") {
+                let subject = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+                println!("    {}", format!("re: {subject}").dimmed());
+            }
+            let body = inbox::snippet(item, "text", 180);
+            if !body.is_empty() {
+                println!("    {body}");
+            }
+        }
+    }
+}
+
+enum Message {
+    Items(Vec<Value>),
+    Error(String, u64),
+    Cycled,
+}
+
+enum Control {
+    Refresh,
+}
+
+struct App {
+    items: Vec<Value>,
+    lines: Vec<Line<'static>>,
+    scroll: usize,
+    total_lines: usize,
+    body_height: usize,
+    interval: u64,
+    next_at: Instant,
+    total_new: usize,
+    status: String,
+    out: Option<File>,
+}
+
+impl App {
+    fn new(interval: u64, out: Option<File>) -> Self {
+        Self {
+            items: Vec::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            total_lines: 0,
+            body_height: 10,
+            interval,
+            next_at: Instant::now(),
+            total_new: 0,
+            status: String::new(),
+            out,
+        }
+    }
+
+    fn push_items(&mut self, items: Vec<Value>) {
+        for item in &items {
+            if let Some(file) = &mut self.out {
+                let _ = writeln!(file, "{}", slack::json(item.clone()));
+            }
+        }
+        self.total_new += items.len();
+        self.items.extend(items);
+        if self.items.len() > 500 {
+            let excess = self.items.len() - 500;
+            self.items.drain(0..excess);
+        }
+        self.rebuild_lines();
+    }
+
+    fn rebuild_lines(&mut self) {
+        let sections = [
+            ("Mentions", "mention", SAFFRON),
+            ("Personal chats", "dm", GREEN),
+            ("Thread replies", "thread", BLUE),
+        ];
+        let mut lines = Vec::new();
+        for (title, kind, color) in sections {
+            let group: Vec<&Value> = self
+                .items
+                .iter()
+                .filter(|item| item.get("type").and_then(Value::as_str) == Some(kind))
+                .collect();
+            if group.is_empty() {
+                continue;
+            }
+            lines.push(Line::from(Span::styled(
+                format!(" {title} ({}) ", group.len()),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )));
+            for item in group {
+                let user = text(item, "user").unwrap_or_else(|| "someone".to_string());
+                let channel = text(item, "channel").unwrap_or_default();
+                let when = inbox::relative_time(timestamp(item));
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        user,
+                        Style::default().fg(color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  {channel}  ·  {when}"),
+                        Style::default().fg(MUTED),
+                    ),
+                ]));
+                if let Some(subject) = text(item, "thread_subject") {
+                    let subject = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+                    lines.push(Line::from(Span::styled(
+                        format!("    re: {subject}"),
+                        Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                    )));
+                }
+                let body = inbox::snippet(item, "text", 160);
+                if !body.is_empty() {
+                    lines.push(Line::from(Span::raw(format!("    {body}"))));
+                }
+            }
+            lines.push(Line::raw(""));
+        }
+        self.total_lines = lines.len();
+        self.lines = lines;
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.total_lines.saturating_sub(self.body_height)
+    }
+
+    fn draw(&mut self, frame: &mut ratatui::Frame) {
+        let area = frame.area();
+        let rows = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+        let remaining = self
+            .next_at
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        let header = Line::from(vec![
+            Span::styled(
+                " inbox ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(SAFFRON)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(format!(
+                "  watching every {}s  ·  {} new  ·  next in {}s",
+                self.interval, self.total_new, remaining
+            )),
+            Span::styled(
+                if self.status.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ·  {}", self.status)
+                },
+                Style::default().fg(Color::Red),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(header), rows[0]);
+
+        let block = Block::bordered()
+            .title(" messages ")
+            .border_style(Style::default().fg(SAFFRON));
+        let inner = block.inner(rows[1]);
+        frame.render_widget(block, rows[1]);
+        self.body_height = inner.height as usize;
+
+        let visible: Vec<Line> = self
+            .lines
+            .iter()
+            .skip(self.scroll)
+            .take(inner.height as usize)
+            .cloned()
+            .collect();
+        let body = if self.items.is_empty() {
+            Text::from(Line::from(Span::styled(
+                "Waiting for new mentions, thread replies and DMs…",
+                Style::default().fg(MUTED),
+            )))
+        } else {
+            Text::from(visible)
+        };
+        frame.render_widget(Paragraph::new(body), inner);
+
+        let footer = Line::from(Span::styled(
+            " q quit · ↑↓/j/k scroll · pgup/pgdn · g/G top/bottom · r refresh",
+            Style::default().fg(MUTED),
+        ));
+        frame.render_widget(Paragraph::new(footer), rows[2]);
+    }
+}
+
+pub fn run_watch(session: Session) -> Result<()> {
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    let result = watch_loop(&mut terminal, session);
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+    result
+}
+
+fn watch_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    session: Session,
+) -> Result<()> {
+    let interval = session.options.interval.max(5);
+    let out = session
+        .options
+        .out
+        .as_deref()
+        .map(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        })
+        .transpose()?;
+    let mut app = App::new(interval, out);
+    let (sender, receiver): (Sender<Message>, Receiver<Message>) = mpsc::channel();
+    let (control_sender, control_receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut session = session;
+        loop {
+            match session.cycle() {
+                Ok(items) => {
+                    session.note_success();
+                    if sender.send(Message::Items(items)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    let retry_in = session.note_failure();
+                    if sender
+                        .send(Message::Error(error.to_string(), retry_in))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(retry_in));
+                    continue;
+                }
+            }
+            if sender.send(Message::Cycled).is_err() {
+                return;
+            }
+            let mut waited = 0.0;
+            while waited < interval as f64 {
+                if let Ok(Control::Refresh) = control_receiver.try_recv() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                waited += 0.1;
+            }
+        }
+    });
+
+    loop {
+        while let Ok(message) = receiver.try_recv() {
+            match message {
+                Message::Items(items) => app.push_items(items),
+                Message::Error(error, retry_in) => {
+                    app.status = format!("{error} · reconnecting in {retry_in}s")
+                }
+                Message::Cycled => {
+                    app.next_at = Instant::now() + Duration::from_secs(interval);
+                    app.status.clear();
+                }
+            }
+        }
+        terminal.draw(|frame| app.draw(frame))?;
+        if event::poll(Duration::from_millis(200))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('r') => {
+                        let _ = control_sender.send(Control::Refresh);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.scroll = (app.scroll + 3).min(app.max_scroll());
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.scroll = app.scroll.saturating_sub(3);
+                    }
+                    KeyCode::PageDown => {
+                        app.scroll = (app.scroll + app.body_height).min(app.max_scroll());
+                    }
+                    KeyCode::PageUp => {
+                        app.scroll = app.scroll.saturating_sub(app.body_height);
+                    }
+                    KeyCode::Char('g') => app.scroll = 0,
+                    KeyCode::Char('G') => app.scroll = app.max_scroll(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn timestamp(value: &Value) -> f64 {
+    value
+        .get("ts")
+        .and_then(Value::as_str)
+        .and_then(|ts| ts.parse::<f64>().ok())
+        .unwrap_or_else(crate::config::now)
+}
