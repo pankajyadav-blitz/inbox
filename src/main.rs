@@ -261,6 +261,17 @@ fn user_json(user: &User) -> Value {
     })
 }
 
+fn render_messages(render: inbox::Render, api: &mut Api, messages: &[Value], title: &str) {
+    if render == inbox::Render::Json {
+        for message in messages {
+            emit(slim_message(message));
+        }
+    } else {
+        let users = inbox::load_users(api).unwrap_or_default();
+        ui::print_messages(messages, &users, title);
+    }
+}
+
 fn find_users(users: &[User], needle: &str) -> Vec<User> {
     let needle = needle.trim_start_matches('@').to_lowercase();
     users
@@ -342,19 +353,28 @@ fn main() -> Result<()> {
     match command {
         Command::Init { force } => {
             let path = config::init_config(force)?;
-            emit(json!({"config": path, "token": "set"}));
+            if render == inbox::Render::Json {
+                emit(json!({"config": path, "token": "set"}));
+            } else {
+                ui::print_init(&path.display().to_string());
+            }
         }
         Command::Config => {
             let configured = config::load_config()
                 .map(|config| !config.token.is_empty())
                 .unwrap_or(false);
             let env_token = config::read_env().contains_key("SLACK_USER_TOKEN");
-            emit(json!({
+            let value = json!({
                 "config": config::config_path(),
                 "token_configured": configured,
                 "env_token_present": env_token,
                 "state": State::path(),
-            }));
+            });
+            if render == inbox::Render::Json {
+                emit(value);
+            } else {
+                ui::print_config(&value);
+            }
         }
         Command::Check {
             hours,
@@ -480,13 +500,13 @@ fn main() -> Result<()> {
             thread_ts,
             text,
             confirm,
-        } => send_message(target, text, Some(thread_ts), confirm)?,
+        } => send_message(target, text, Some(thread_ts), confirm, render)?,
         Command::Send {
             target,
             text: message,
             thread,
             confirm,
-        } => send_message(target, message, thread, confirm)?,
+        } => send_message(target, message, thread, confirm, render)?,
         Command::Upload {
             target,
             path,
@@ -523,26 +543,45 @@ fn main() -> Result<()> {
                 body["thread_ts"] = json!(thread);
             }
             api.post("files.completeUploadExternal", &body)?;
-            emit(json!({"file_id": file_id, "channel": channel_id}));
+            if render == inbox::Render::Json {
+                emit(json!({"file_id": file_id, "channel": channel_id}));
+            } else {
+                ui::print_uploaded(&file_id, &channel_id);
+            }
         }
         Command::Whoami => {
             let mut api = Api::new()?;
             let value = api.auth_test()?;
-            emit(json!({
+            let value = json!({
                 "user": text(&value, "user"),
                 "user_id": text(&value, "user_id"),
                 "team": text(&value, "team"),
-            }));
+            });
+            if render == inbox::Render::Json {
+                emit(value);
+            } else {
+                ui::print_whoami(&value);
+            }
         }
         Command::Scopes => {
             let mut api = Api::new()?;
-            emit(json!(api.scopes()?));
+            let scopes = api.scopes()?;
+            if render == inbox::Render::Json {
+                emit(json!(scopes));
+            } else {
+                ui::print_scopes(&scopes);
+            }
         }
         Command::User { name } => {
             let mut api = Api::new()?;
             let users: Vec<User> = inbox::load_users(&mut api)?.into_values().collect();
-            for user in find_users(&users, &name) {
-                emit(user_json(&user));
+            let matches: Vec<Value> = find_users(&users, &name).iter().map(user_json).collect();
+            if render == inbox::Render::Json {
+                for user in matches {
+                    emit(user);
+                }
+            } else {
+                ui::print_users(&matches);
             }
         }
         Command::Channels { all, search } => {
@@ -553,6 +592,7 @@ fn main() -> Result<()> {
                 "public_channel,private_channel"
             };
             let needle = search.map(|value| value.to_lowercase());
+            let mut channels = Vec::new();
             for channel in api.users_conversations(types)? {
                 let id = text(&channel, "id").unwrap_or_default();
                 let name = text(&channel, "name").unwrap_or_default();
@@ -563,11 +603,18 @@ fn main() -> Result<()> {
                         continue;
                     }
                 }
-                emit(json!({
+                channels.push(json!({
                     "id": id,
                     "name": name,
                     "user": user,
                 }));
+            }
+            if render == inbox::Render::Json {
+                for channel in channels {
+                    emit(channel);
+                }
+            } else {
+                ui::print_channels(&channels);
             }
         }
         Command::History {
@@ -580,9 +627,8 @@ fn main() -> Result<()> {
             let channel_id = resolve_channel(&mut api, &channel)?;
             let oldest = from.as_deref().map(|date| epoch(date, false)).transpose()?;
             let latest = to.as_deref().map(|date| epoch(date, true)).transpose()?;
-            for message in api.history(&channel_id, oldest, latest, limit)? {
-                emit(slim_message(&message));
-            }
+            let messages = api.history(&channel_id, oldest, latest, limit)?;
+            render_messages(render, &mut api, &messages, &channel);
         }
         Command::Dm {
             name,
@@ -595,16 +641,14 @@ fn main() -> Result<()> {
             let channel_id = resolve_channel(&mut api, &target)?;
             let oldest = from.as_deref().map(|date| epoch(date, false)).transpose()?;
             let latest = to.as_deref().map(|date| epoch(date, true)).transpose()?;
-            for message in api.history(&channel_id, oldest, latest, limit)? {
-                emit(slim_message(&message));
-            }
+            let messages = api.history(&channel_id, oldest, latest, limit)?;
+            render_messages(render, &mut api, &messages, &format!("@{name}"));
         }
         Command::Thread { channel, ts } => {
             let mut api = Api::new()?;
             let channel_id = resolve_channel(&mut api, &channel)?;
-            for message in api.replies(&channel_id, &ts, None, 200)? {
-                emit(slim_message(&message));
-            }
+            let messages = api.replies(&channel_id, &ts, None, 200)?;
+            render_messages(render, &mut api, &messages, &format!("{channel} thread"));
         }
         Command::Search {
             query,
@@ -635,7 +679,7 @@ fn main() -> Result<()> {
             if let Some(date) = before {
                 query.push_str(&format!(" before:{date}"));
             }
-            let mut printed = 0;
+            let mut results = Vec::new();
             'pages: for page in 1..=pages.max(1) {
                 let value = api.search(&query, page)?;
                 let Some(matches) = value
@@ -647,7 +691,7 @@ fn main() -> Result<()> {
                 };
                 for found in matches {
                     let channel = found.get("channel").cloned().unwrap_or_else(|| json!({}));
-                    emit(json!({
+                    results.push(json!({
                         "channel": text(&channel, "name"),
                         "channel_id": text(&channel, "id"),
                         "user": text(found, "username"),
@@ -655,8 +699,7 @@ fn main() -> Result<()> {
                         "text": text(found, "text"),
                         "permalink": text(found, "permalink"),
                     }));
-                    printed += 1;
-                    if printed >= count {
+                    if results.len() >= count {
                         break 'pages;
                     }
                 }
@@ -669,6 +712,13 @@ fn main() -> Result<()> {
                 if page >= total_pages {
                     break;
                 }
+            }
+            if render == inbox::Render::Json {
+                for result in results {
+                    emit(result);
+                }
+            } else {
+                ui::print_search(&results);
             }
         }
         Command::Files {
@@ -684,19 +734,30 @@ fn main() -> Result<()> {
             };
             let ts_from = from.as_deref().map(|date| epoch(date, false)).transpose()?;
             let ts_to = to.as_deref().map(|date| epoch(date, true)).transpose()?;
-            for file in api.files(user_id.as_deref(), ts_from, ts_to, types.as_deref(), 200)? {
-                emit(json!({
-                    "id": text(&file, "id"),
-                    "name": text(&file, "name"),
-                    "title": text(&file, "title"),
-                    "filetype": text(&file, "filetype"),
-                    "user": text(&file, "user"),
-                    "created": file.get("created").and_then(Value::as_u64),
-                    "channels": file.get("channels").cloned().unwrap_or_else(|| json!([])),
-                    "ims": file.get("ims").cloned().unwrap_or_else(|| json!([])),
-                    "groups": file.get("groups").cloned().unwrap_or_else(|| json!([])),
-                    "permalink": text(&file, "permalink"),
-                }));
+            let files: Vec<Value> = api
+                .files(user_id.as_deref(), ts_from, ts_to, types.as_deref(), 200)?
+                .iter()
+                .map(|file| {
+                    json!({
+                        "id": text(file, "id"),
+                        "name": text(file, "name"),
+                        "title": text(file, "title"),
+                        "filetype": text(file, "filetype"),
+                        "user": text(file, "user"),
+                        "created": file.get("created").and_then(Value::as_u64),
+                        "channels": file.get("channels").cloned().unwrap_or_else(|| json!([])),
+                        "ims": file.get("ims").cloned().unwrap_or_else(|| json!([])),
+                        "groups": file.get("groups").cloned().unwrap_or_else(|| json!([])),
+                        "permalink": text(file, "permalink"),
+                    })
+                })
+                .collect();
+            if render == inbox::Render::Json {
+                for file in files {
+                    emit(file);
+                }
+            } else {
+                ui::print_files(&files);
             }
         }
         Command::Download { file_id, path } => {
@@ -705,7 +766,12 @@ fn main() -> Result<()> {
             let url = text(&file, "url_private").context("file has no url_private")?;
             let bytes = api.download_bytes(&url)?;
             std::fs::write(&path, bytes)?;
-            emit(json!({"saved": path, "name": text(&file, "name")}));
+            let name = text(&file, "name");
+            if render == inbox::Render::Json {
+                emit(json!({"saved": path, "name": name}));
+            } else {
+                ui::print_saved(&path, name.as_deref());
+            }
         }
         Command::React {
             channel,
@@ -713,7 +779,7 @@ fn main() -> Result<()> {
             emoji,
             confirm,
         } => {
-            react_command("reactions.add", channel, ts, emoji, confirm)?;
+            react_command("reactions.add", channel, ts, emoji, confirm, render)?;
         }
         Command::Unreact {
             channel,
@@ -721,7 +787,7 @@ fn main() -> Result<()> {
             emoji,
             confirm,
         } => {
-            react_command("reactions.remove", channel, ts, emoji, confirm)?;
+            react_command("reactions.remove", channel, ts, emoji, confirm, render)?;
         }
     }
     Ok(())
@@ -750,6 +816,7 @@ fn send_message(
     message: Vec<String>,
     thread: Option<String>,
     confirm: bool,
+    render: inbox::Render,
 ) -> Result<()> {
     if !confirm {
         bail!(
@@ -763,10 +830,13 @@ fn send_message(
         body["thread_ts"] = json!(thread);
     }
     let value = api.post("chat.postMessage", &body)?;
-    emit(json!({
-        "channel": text(&value, "channel"),
-        "ts": text(&value, "ts"),
-    }));
+    let channel = text(&value, "channel").unwrap_or_default();
+    let ts = text(&value, "ts").unwrap_or_default();
+    if render == inbox::Render::Json {
+        emit(json!({"channel": channel, "ts": ts}));
+    } else {
+        ui::print_sent(&channel, &ts);
+    }
     Ok(())
 }
 
@@ -776,6 +846,7 @@ fn react_command(
     ts: String,
     emoji: String,
     confirm: bool,
+    render: inbox::Render,
 ) -> Result<()> {
     if !confirm {
         bail!("refusing to react without --confirm (only when the user asked for it)");
@@ -791,6 +862,10 @@ fn react_command(
             "name": emoji,
         }),
     )?;
-    emit(json!({"ok": true, "reaction": emoji}));
+    if render == inbox::Render::Json {
+        emit(json!({"ok": true, "reaction": emoji}));
+    } else {
+        ui::print_reaction(&emoji);
+    }
     Ok(())
 }

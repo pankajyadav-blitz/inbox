@@ -1,7 +1,7 @@
-use crate::inbox::{self, Session};
+use crate::inbox::{self, Session, User};
 use crate::slack;
 use anyhow::Result;
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -88,6 +88,218 @@ pub fn open_in_browser(url: &str) -> Result<()> {
     }
     #[allow(unreachable_code)]
     Err(anyhow::anyhow!("opening a browser is not supported here"))
+}
+
+pub fn print_whoami(value: &Value) {
+    init_colors();
+    println!(
+        "{} {} {}",
+        text(value, "user").unwrap_or_default().bold(),
+        text(value, "user_id").unwrap_or_default().dimmed(),
+        format!("· {}", text(value, "team").unwrap_or_default()).dimmed()
+    );
+}
+
+pub fn print_scopes(scopes: &[String]) {
+    init_colors();
+    println!("{}", " scopes ".black().on_yellow().bold());
+    for scope in scopes {
+        println!("  {scope}");
+    }
+}
+
+pub fn print_users(users: &[Value]) {
+    init_colors();
+    println!(
+        "{} {}",
+        " people ".black().on_yellow().bold(),
+        format!("{} match(es)", users.len()).dimmed()
+    );
+    for user in users {
+        let name = text(user, "name").unwrap_or_default();
+        let real = text(user, "real_name").unwrap_or_default();
+        let email = text(user, "email").unwrap_or_default();
+        let id = text(user, "id").unwrap_or_default();
+        println!(
+            "  {} {} {} {}",
+            name.bold(),
+            real.dimmed(),
+            id.dimmed(),
+            email.dimmed()
+        );
+    }
+}
+
+pub fn print_channels(channels: &[Value]) {
+    init_colors();
+    println!(
+        "{} {}",
+        " channels ".black().on_yellow().bold(),
+        format!("{} conversation(s)", channels.len()).dimmed()
+    );
+    for channel in channels {
+        let name = text(channel, "name").unwrap_or_default();
+        let id = text(channel, "id").unwrap_or_default();
+        let user = text(channel, "user").unwrap_or_default();
+        println!(
+            "  {} {} {}",
+            if name.is_empty() { id.clone() } else { name }.bold(),
+            id.dimmed(),
+            user.dimmed()
+        );
+    }
+}
+
+pub fn print_messages(
+    messages: &[Value],
+    users: &std::collections::HashMap<String, User>,
+    title: &str,
+) {
+    init_colors();
+    println!(
+        "{} {}",
+        format!(" {title} ").black().on_yellow().bold(),
+        format!("{} message(s)", messages.len()).dimmed()
+    );
+    for message in messages {
+        let user_id = text(message, "user").unwrap_or_default();
+        let user = if user_id.is_empty() {
+            "unknown".to_string()
+        } else {
+            inbox::user_label(users, &user_id)
+        };
+        let when = format_timestamp(&text(message, "ts").unwrap_or_default());
+        println!("\n  {} {}", user.bold(), when.dimmed());
+        print_body(&text(message, "text").unwrap_or_default());
+    }
+}
+
+pub fn print_search(results: &[Value]) {
+    init_colors();
+    println!(
+        "{} {}",
+        " search ".black().on_yellow().bold(),
+        format!("{} result(s)", results.len()).dimmed()
+    );
+    for result in results {
+        let user = text(result, "user").unwrap_or_default();
+        let channel = text(result, "channel").unwrap_or_default();
+        let when = format_timestamp(&text(result, "ts").unwrap_or_default());
+        println!(
+            "\n  {} {} {}",
+            user.bold(),
+            format!("in {channel}").dimmed(),
+            when.dimmed()
+        );
+        print_body(&text(result, "text").unwrap_or_default());
+        if let Some(url) = text(result, "permalink") {
+            println!("    {}", format!("↗ {url}").dimmed());
+        }
+    }
+}
+
+pub fn print_files(files: &[Value]) {
+    init_colors();
+    println!(
+        "{} {}",
+        " files ".black().on_yellow().bold(),
+        format!("{} file(s)", files.len()).dimmed()
+    );
+    for file in files {
+        let name = text(file, "name").unwrap_or_default();
+        let id = text(file, "id").unwrap_or_default();
+        let kind = text(file, "filetype").unwrap_or_default();
+        println!(
+            "  {} {} {}",
+            if name.is_empty() { id.clone() } else { name }.bold(),
+            kind.dimmed(),
+            id.dimmed()
+        );
+        if let Some(url) = text(file, "permalink") {
+            println!("    {}", format!("↗ {url}").dimmed());
+        }
+    }
+}
+
+pub fn print_saved(path: &str, name: Option<&str>) {
+    init_colors();
+    println!(
+        "{} {}{}",
+        " saved ".black().on_green().bold(),
+        path,
+        name.map(|name| format!(" · {name}")).unwrap_or_default()
+    );
+}
+
+pub fn print_sent(channel: &str, ts: &str) {
+    init_colors();
+    println!(
+        "{} {} {}",
+        " sent ".black().on_green().bold(),
+        channel,
+        ts.dimmed()
+    );
+}
+
+pub fn print_uploaded(file_id: &str, channel: &str) {
+    init_colors();
+    println!(
+        "{} {} {}",
+        " uploaded ".black().on_green().bold(),
+        file_id,
+        format!("to {channel}").dimmed()
+    );
+}
+
+pub fn print_reaction(emoji: &str) {
+    init_colors();
+    println!("{} :{}:", " reaction ".black().on_green().bold(), emoji);
+}
+
+pub fn print_init(path: &str) {
+    init_colors();
+    println!(
+        "{} {} {}",
+        " config ".black().on_yellow().bold(),
+        path,
+        "· token set".dimmed()
+    );
+}
+
+pub fn print_config(value: &Value) {
+    init_colors();
+    let path = text(value, "config").unwrap_or_default();
+    let configured = value
+        .get("token_configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    println!(
+        "{} {} {}",
+        " config ".black().on_yellow().bold(),
+        path,
+        if configured {
+            "· token configured".green().to_string()
+        } else {
+            "· token missing (run `inbox init`)".red().to_string()
+        }
+    );
+}
+
+fn format_timestamp(ts: &str) -> String {
+    let Ok(seconds) = ts.parse::<f64>() else {
+        return ts.to_string();
+    };
+    chrono::Local
+        .timestamp_opt(seconds as i64, 0)
+        .single()
+        .map(|moment| moment.format("%d %b %H:%M").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+fn print_body(body: &str) {
+    for line in body.lines() {
+        println!("    {line}");
+    }
 }
 
 pub fn print_check(items: &[Value], checkpoint: f64) {

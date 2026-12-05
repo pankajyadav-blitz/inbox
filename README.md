@@ -100,8 +100,11 @@ token.
 
 ### Output modes
 
-- Terminal: pretty text for `check`, live TUI for `watch`.
-- Piped or `--json`: JSON lines. `check` prints one object per item.
+- Terminal: every command has a human-readable view; `check` is a grouped list,
+  `watch` is a live TUI, and `history`/`search`/`thread` show messages with
+  permalinks.
+- Piped or `--json`: JSON lines, so an agent can parse it. `check` prints one
+  object per item.
 - `--pretty`: force the UI even when piped.
 
 ```json
