@@ -141,6 +141,6 @@ For the agent's read-then-decide loop:
 git tag v0.1.0 && git push origin main v0.1.0
 ```
 
-The `release` workflow builds Linux (x86_64), macOS (x86_64, aarch64) and Windows
-(x86_64) binaries and publishes them as GitHub release assets. `inbox update`
-and the install scripts read `releases/latest`.
+The `release` workflow builds Linux (x86_64) and Windows (x86_64) binaries and
+publishes them as GitHub release assets. `inbox update` and the install scripts
+read `releases/latest`. macOS is built from source for now.
