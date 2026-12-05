@@ -41,6 +41,55 @@ fn section_title(title: &str, count: usize, color: owo_colors::Rgb) -> String {
         .to_string()
 }
 
+pub fn open_in_browser(url: &str) -> Result<()> {
+    if let Ok(browser) = std::env::var("BROWSER") {
+        let mut parts = browser.split_whitespace();
+        if let Some(program) = parts.next() {
+            let mut command = std::process::Command::new(program);
+            command.args(parts).arg(url);
+            if command.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for program in ["xdg-open", "wslview", "sensible-browser"] {
+            if std::process::Command::new(program).arg(url).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        if std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        return Err(anyhow::anyhow!(
+            "could not open a browser (tried xdg-open, wslview, sensible-browser, cmd.exe)"
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("could not open browser: {error}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| anyhow::anyhow!("could not open browser: {error}"));
+    }
+    #[allow(unreachable_code)]
+    Err(anyhow::anyhow!("opening a browser is not supported here"))
+}
+
 pub fn print_check(items: &[Value], checkpoint: f64) {
     init_colors();
     let mentions: Vec<&Value> = items
@@ -104,6 +153,9 @@ pub fn print_check(items: &[Value], checkpoint: f64) {
             if !body.is_empty() {
                 println!("    {body}");
             }
+            if let Some(url) = text(item, "url") {
+                println!("    {}", format!("↗ {url}").dimmed());
+            }
         }
     }
 }
@@ -129,6 +181,7 @@ struct App {
     total_new: usize,
     status: String,
     out: Option<File>,
+    latest_url: Option<String>,
 }
 
 impl App {
@@ -144,6 +197,7 @@ impl App {
             total_new: 0,
             status: String::new(),
             out,
+            latest_url: None,
         }
     }
 
@@ -151,6 +205,9 @@ impl App {
         for item in &items {
             if let Some(file) = &mut self.out {
                 let _ = writeln!(file, "{}", slack::json(item.clone()));
+            }
+            if let Some(url) = text(item, "url") {
+                self.latest_url = Some(url);
             }
         }
         self.total_new += items.len();
@@ -281,7 +338,7 @@ impl App {
         frame.render_widget(Paragraph::new(body), inner);
 
         let footer = Line::from(Span::styled(
-            " q quit · ↑↓/j/k scroll · pgup/pgdn · g/G top/bottom · r refresh",
+            " q quit · ↑↓/j/k scroll · pgup/pgdn · g/G top/bottom · r refresh · o open latest",
             Style::default().fg(MUTED),
         ));
         frame.render_widget(Paragraph::new(footer), rows[2]);
@@ -379,6 +436,14 @@ fn watch_loop(
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Char('r') => {
                         let _ = control_sender.send(Control::Refresh);
+                    }
+                    KeyCode::Char('o') => {
+                        if let Some(url) = app.latest_url.clone() {
+                            app.status = match open_in_browser(&url) {
+                                Ok(()) => format!("opened {url}"),
+                                Err(error) => error.to_string(),
+                            };
+                        }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         app.scroll = (app.scroll + 3).min(app.max_scroll());

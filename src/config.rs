@@ -29,6 +29,7 @@ pub fn slack_dir() -> PathBuf {
 
 pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"))
         .join(CONFIG_DIR)

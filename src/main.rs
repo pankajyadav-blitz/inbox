@@ -1,3 +1,4 @@
+mod clean;
 mod config;
 mod inbox;
 mod slack;
@@ -53,10 +54,19 @@ enum Command {
         #[arg(long, help = "desktop notification for each batch of new messages")]
         notify: bool,
     },
-    /// Mark everything up to now as read.
-    MarkRead,
     /// Update inbox to the latest GitHub release.
     Update,
+    /// Open a message permalink in your browser.
+    Open { url: String },
+    /// Mark everything up to now as read.
+    MarkRead,
+    /// Delete local state, caches and logs (config/token kept unless --all).
+    Clean {
+        #[arg(short = 'y', long, help = "skip the confirmation prompt")]
+        yes: bool,
+        #[arg(long, help = "also delete the config file and its token")]
+        all: bool,
+    },
     /// Show config, checkpoint and whether the watcher is running.
     Status,
     /// Print shell completions (bash, zsh, fish, elvish, powershell).
@@ -387,6 +397,39 @@ fn main() -> Result<()> {
             },
         )?,
         Command::Update => update::run()?,
+        Command::Open { url } => {
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                bail!("open expects a full http(s) URL from `inbox check --json`");
+            }
+            ui::open_in_browser(&url)?;
+            if render == inbox::Render::Json {
+                emit(json!({"opened": url}));
+            } else {
+                println!("opened {url}");
+            }
+        }
+        Command::Clean { yes, all } => {
+            if !yes {
+                confirm_clean(all)?;
+            }
+            let report = clean::run(all)?;
+            if render == inbox::Render::Json {
+                emit(report.to_json());
+            } else {
+                for (path, bytes) in &report.removed {
+                    println!("removed {} ({} bytes)", path.display(), bytes);
+                }
+                if report.removed.is_empty() {
+                    println!("Nothing to clean.");
+                } else {
+                    println!(
+                        "freed {} bytes · {}",
+                        report.bytes_freed(),
+                        if all { "config removed" } else { "config kept" }
+                    );
+                }
+            }
+        }
         Command::MarkRead => {
             let checkpoint = inbox::mark_read()?;
             if render == inbox::Render::Json {
@@ -680,6 +723,24 @@ fn main() -> Result<()> {
         } => {
             react_command("reactions.remove", channel, ts, emoji, confirm)?;
         }
+    }
+    Ok(())
+}
+
+fn confirm_clean(all: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        bail!("refusing to clean without -y in a non-interactive shell");
+    }
+    print!(
+        "Delete inbox state, caches and logs{}? [y/N] ",
+        if all { " AND the saved token" } else { "" }
+    );
+    std::io::Write::flush(&mut std::io::stdout())?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        bail!("cancelled");
     }
     Ok(())
 }

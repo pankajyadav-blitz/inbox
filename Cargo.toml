@@ -1,6 +1,6 @@
 [package]
 name = "slack-inbox"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Watch your Slack mentions, thread replies and DMs, as JSON lines"
 

@@ -77,6 +77,7 @@ token.
 | `inbox watch` | live TUI, polls every 15s (`--interval N`, `--notify`, `--out FILE`) |
 | `inbox mark-read` | move the checkpoint to now |
 | `inbox status` | config, token, checkpoint, watcher state |
+| `inbox clean [-y] [--all]` | delete state, caches and logs; `--all` also removes the token |
 | `inbox update` | update to the latest release |
 | `inbox init` | copy the ack-bot token into the config |
 | `inbox whoami` / `scopes` | identity and token scopes |
@@ -86,6 +87,7 @@ token.
 | `inbox dm NAME [--from D] [--to D]` | a person's DM |
 | `inbox thread '#chan' TS` | every reply in a thread |
 | `inbox search 'QUERY' [--from-user N] [--in-channel C] [--threads] [--after D] [--before D] [--pages N]` | search messages |
+| `inbox open URL` | open a message permalink in your browser |
 | `inbox files [--user N] [--from D] [--to D]` | files |
 | `inbox download ID PATH` | download a file |
 | `inbox send '@name' 'text' [--thread TS] --confirm` | send as you |
@@ -134,6 +136,10 @@ For the agent's read-then-decide loop:
 - checkpoint + tracked threads: `~/.slack/inbox_state.json`
 - watcher lock: `~/.slack/inbox.lock`
 - JSON log (when `--out` is used): your chosen path
+
+`inbox clean -y` removes the checkpoint/tracked threads, the user cache, the
+lock and the default logs (`~/.slack/inbox.jsonl`, `~/.slack/inbox.log`). The
+config and token are kept; add `--all` to remove those too.
 
 ## Releasing
 

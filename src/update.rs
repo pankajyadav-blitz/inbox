@@ -25,6 +25,17 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+fn version(value: &str) -> (u64, u64, u64) {
+    let mut parts = value
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
 pub fn run() -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
     let agent = agent();
@@ -45,6 +56,10 @@ pub fn run() -> Result<()> {
     let latest = tag.trim_start_matches('v');
     if latest == current {
         println!("inbox is already up to date (v{current})");
+        return Ok(());
+    }
+    if version(latest) < version(current) {
+        println!("inbox v{current} is newer than the latest release ({tag}); nothing to do");
         return Ok(());
     }
     let asset = asset_name()?;

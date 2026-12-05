@@ -147,6 +147,7 @@ pub struct Session {
     pub users: HashMap<String, User>,
     pub self_info: Value,
     pub since: f64,
+    pub base_url: String,
     pub options: Options,
     pub failures: u32,
     _lock: Option<File>,
@@ -182,8 +183,9 @@ impl Session {
             api,
             state,
             users,
-            self_info,
+            self_info: self_info.clone(),
             since,
+            base_url: text(&self_info, "url").unwrap_or_default(),
             options,
             failures: 0,
             _lock: lock,
@@ -209,6 +211,7 @@ impl Session {
             &self.self_info,
             self.since,
             &self.options,
+            &self.base_url,
         )?;
         self.since = if max_ts > self.since {
             max_ts
@@ -392,6 +395,22 @@ fn message_thread_ts(message: &Value) -> Option<String> {
     None
 }
 
+fn message_url(base: &str, channel_id: &str, ts: &str, thread_ts: Option<&str>) -> Option<String> {
+    let base = base.trim_end_matches('/');
+    if base.is_empty() || channel_id.is_empty() || ts.is_empty() {
+        return None;
+    }
+    let compact_ts = ts.replace('.', "");
+    Some(match thread_ts {
+        Some(thread_ts) if thread_ts != ts => {
+            format!(
+                "{base}/archives/{channel_id}/p{compact_ts}?thread_ts={thread_ts}&cid={channel_id}"
+            )
+        }
+        _ => format!("{base}/archives/{channel_id}/p{compact_ts}"),
+    })
+}
+
 fn text(value: &Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -476,6 +495,7 @@ fn collect(
     self_info: &Value,
     since: f64,
     options: &Options,
+    base_url: &str,
 ) -> Result<(f64, Vec<Value>)> {
     let self_id = text(self_info, "user_id").unwrap_or_default();
     let self_username = text(self_info, "user").unwrap_or_default();
@@ -495,15 +515,24 @@ fn collect(
         let channel_id = text(&channel, "id");
         let channel_name = text(&channel, "name");
         let thread_ts = message_thread_ts(&found).or_else(|| text(&found, "ts"));
+        let message_ts = text(&found, "ts").unwrap_or_default();
+        let url = message_url(
+            base_url,
+            channel_id.as_deref().unwrap_or(""),
+            &message_ts,
+            thread_ts.as_deref(),
+        );
+        let permalink = text(&found, "permalink").or_else(|| url.clone());
         let item = json!({
             "type": "mention",
             "channel": channel_name,
             "channel_id": channel_id,
             "user": text(&found, "username"),
-            "ts": text(&found, "ts"),
+            "ts": message_ts,
             "text": text(&found, "text"),
             "thread_ts": thread_ts,
-            "permalink": text(&found, "permalink"),
+            "permalink": permalink,
+            "url": url,
         });
         emit_item(&mut items, &mut emitted, &mut max_ts, item);
         remember_thread(
@@ -569,15 +598,24 @@ fn collect(
             if text(&message, "text").is_none() && message.get("files").is_none() {
                 continue;
             }
+            let message_ts_text = text(&message, "ts").unwrap_or_default();
+            let thread_ts = text(&message, "thread_ts");
+            let url = message_url(
+                base_url,
+                &channel_id,
+                &message_ts_text,
+                thread_ts.as_deref(),
+            );
             let item = json!({
                 "type": "dm",
                 "channel": channel_name,
                 "channel_id": channel_id,
                 "user": user_label(users, &user_id),
                 "user_id": user_id,
-                "ts": text(&message, "ts"),
+                "ts": message_ts_text,
                 "text": text(&message, "text"),
-                "thread_ts": text(&message, "thread_ts"),
+                "thread_ts": thread_ts,
+                "url": url,
             });
             emit_item(&mut items, &mut emitted, &mut max_ts, item);
         }
@@ -632,6 +670,8 @@ fn collect(
             if message_ts <= since || user_id == self_id {
                 continue;
             }
+            let message_ts_text = text(&message, "ts").unwrap_or_default();
+            let url = message_url(base_url, &channel_id, &message_ts_text, Some(&thread_ts));
             let item = json!({
                 "type": "thread",
                 "channel": channel_name,
@@ -640,8 +680,9 @@ fn collect(
                 "thread_subject": subject,
                 "user": user_label(users, &user_id),
                 "user_id": user_id,
-                "ts": text(&message, "ts"),
+                "ts": message_ts_text,
                 "text": text(&message, "text"),
+                "url": url,
             });
             emit_item(&mut items, &mut emitted, &mut max_ts, item);
         }
