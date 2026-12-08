@@ -204,6 +204,19 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Delete one of your own messages. Requires --confirm.
+    Delete {
+        channel: String,
+        ts: String,
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete one of your own files (e.g. an upload in a thread). Requires --confirm.
+    DeleteFile {
+        file_id: String,
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 fn emit(value: Value) {
@@ -860,6 +873,37 @@ fn main() -> Result<()> {
             confirm,
         } => {
             react_command("reactions.remove", channel, ts, emoji, confirm, render)?;
+        }
+        Command::Delete {
+            channel,
+            ts,
+            confirm,
+        } => {
+            if !confirm {
+                bail!(
+                    "refusing to delete without --confirm (show the user the exact message first)"
+                );
+            }
+            let mut api = Api::new()?;
+            let channel_id = resolve_channel(&mut api, &channel)?;
+            api.post("chat.delete", &json!({"channel": channel_id, "ts": ts}))?;
+            if render == inbox::Render::Json {
+                emit(json!({"ok": true, "deleted": "message", "channel": channel_id, "ts": ts}));
+            } else {
+                ui::print_deleted(&format!("{channel_id} {ts}"));
+            }
+        }
+        Command::DeleteFile { file_id, confirm } => {
+            if !confirm {
+                bail!("refusing to delete without --confirm (show the user the exact file first)");
+            }
+            let mut api = Api::new()?;
+            api.post("files.delete", &json!({"file": file_id}))?;
+            if render == inbox::Render::Json {
+                emit(json!({"ok": true, "deleted": "file", "file_id": file_id}));
+            } else {
+                ui::print_deleted(&file_id);
+            }
         }
     }
     Ok(())

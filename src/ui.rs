@@ -351,6 +351,11 @@ pub fn print_uploaded(file_id: &str, channel: &str) {
     );
 }
 
+pub fn print_deleted(what: &str) {
+    init_colors();
+    println!("{} {}", " deleted ".black().on_red().bold(), what);
+}
+
 pub fn print_reaction(emoji: &str) {
     init_colors();
     println!("{} :{}:", " reaction ".black().on_green().bold(), emoji);

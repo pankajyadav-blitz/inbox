@@ -94,6 +94,8 @@ token.
 | `inbox reply '#chan' TS 'text' --confirm` | reply in a thread |
 | `inbox react '#chan' TS emoji --confirm` | react |
 | `inbox upload '#chan' FILE [--comment T] [--thread TS] --confirm` | upload |
+| `inbox delete '#chan' TS --confirm` | delete one of your own messages |
+| `inbox delete-file FILE_ID --confirm` | delete one of your own files |
 | `inbox completions bash\|zsh\|fish\|...` | shell completions |
 
 `CH` can be `#channel`, a channel id (`C...`, `G...`, `D...`), or `@person`.
@@ -150,6 +152,6 @@ config and token are kept; add `--all` to remove those too.
 git tag v0.1.0 && git push origin main v0.1.0
 ```
 
-The `release` workflow builds Linux (x86_64) and Windows (x86_64) binaries and
-publishes them as GitHub release assets. `inbox update` and the install scripts
-read `releases/latest`. macOS is built from source for now.
+The `release` workflow builds Linux (x86_64), macOS (Intel x86_64 and Apple
+Silicon aarch64) and Windows (x86_64) binaries and publishes them as GitHub
+release assets. `inbox update` and the install scripts read `releases/latest`.
