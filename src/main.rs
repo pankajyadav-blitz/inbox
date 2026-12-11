@@ -204,6 +204,15 @@ enum Command {
         #[arg(long)]
         confirm: bool,
     },
+    /// Edit the text of one of your own messages (also a file upload's comment). Requires --confirm.
+    Edit {
+        channel: String,
+        ts: String,
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Delete one of your own messages. Requires --confirm.
     Delete {
         channel: String,
@@ -873,6 +882,31 @@ fn main() -> Result<()> {
             confirm,
         } => {
             react_command("reactions.remove", channel, ts, emoji, confirm, render)?;
+        }
+        Command::Edit {
+            channel,
+            ts,
+            text: message,
+            confirm,
+        } => {
+            if !confirm {
+                bail!(
+                    "refusing to edit without --confirm (show the user the exact new text first)"
+                );
+            }
+            let mut api = Api::new()?;
+            let channel_id = resolve_channel(&mut api, &channel)?;
+            let value = api.post(
+                "chat.update",
+                &json!({"channel": channel_id, "ts": ts, "text": message.join(" ")}),
+            )?;
+            let channel = text(&value, "channel").unwrap_or(channel_id);
+            let ts = text(&value, "ts").unwrap_or(ts);
+            if render == inbox::Render::Json {
+                emit(json!({"ok": true, "edited": "message", "channel": channel, "ts": ts}));
+            } else {
+                ui::print_edited(&channel, &ts);
+            }
         }
         Command::Delete {
             channel,

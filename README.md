@@ -94,6 +94,7 @@ token.
 | `inbox reply '#chan' TS 'text' --confirm` | reply in a thread |
 | `inbox react '#chan' TS emoji --confirm` | react |
 | `inbox upload '#chan' FILE [--comment T] [--thread TS] --confirm` | upload |
+| `inbox edit '#chan' TS 'text' --confirm` | edit one of your own messages (or a file upload's comment) |
 | `inbox delete '#chan' TS --confirm` | delete one of your own messages |
 | `inbox delete-file FILE_ID --confirm` | delete one of your own files |
 | `inbox completions bash\|zsh\|fish\|...` | shell completions |
